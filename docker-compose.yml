@@ -1,0 +1,47 @@
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: leadtrack-api
+    restart: unless-stopped
+    ports:
+      - "7845:7845"
+    env_file:
+      - .env
+    environment:
+      PORT: 7845
+      HOST: 0.0.0.0
+
+  web:
+    build:
+      context: ./frontned
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+    container_name: leadtrack-web
+    restart: unless-stopped
+    ports:
+      - "3847:3847"
+    environment:
+      PORT: 3847
+      HOSTNAME: 0.0.0.0
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # Optional local MongoDB — enable with: docker compose --profile mongo up -d
+  mongo:
+    profiles: ["mongo"]
+    image: mongo:7
+    container_name: leadtrack-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - leadtrack_mongo_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: lead_management
+
+volumes:
+  leadtrack_mongo_data:

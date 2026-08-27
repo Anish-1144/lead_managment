@@ -1,0 +1,194 @@
+# Project Brief: School Leads Call Tracker
+
+Paste this whole document into Cursor as context/instructions before starting work. It covers the full project, with the backend spec'd out in detail.
+
+---
+
+## 1. What we're building
+
+A web app to replace an Excel-based school sales/leads tracker. Sales reps currently track calls to schools in a spreadsheet with 5 tabs (Premium, Mid-Range, Budget, Fee Not Listed, Follow-Up Reminders). We're rebuilding this as:
+
+- **Frontend:** Next.js (App Router)
+- **Backend:** Express.js (Node.js) REST API
+- **Database:** MongoDB (Mongoose ODM)
+- **Excel handling:** `xlsx` (SheetJS) for import, same for export
+
+### Core features
+1. Upload the existing Excel tracker → parse and import all leads into MongoDB
+2. View leads split into "separations" (categories): Premium / Mid-Range / Budget / Fee Not Listed
+3. Update a lead's call/deal status inline (New → In Progress → Interested/Not Interested → Closed Won/Lost, etc.), with full history logged
+4. Detect and flag duplicate leads (same school entered twice, or same phone/email across sheets) so nothing gets called twice
+5. A "Follow-ups" view generated dynamically (not stored) — today's, overdue, and upcoming follow-ups, replacing the manual "Follow-Up Reminders" sheet
+6. Export leads back to Excel by category
+
+---
+
+## 2. Source data shape (from the existing Excel file)
+
+Each of the 4 main sheets (Premium, Mid-Range, Budget, Fee Not Listed) has:
+
+- Row 1: a merged banner/title row (ignore)
+- Row 2: real headers
+- Row 3+: data
+
+Columns: `SCHOOL NAME`, `BOARD`, `FEES` (text range like "1.75-5.35L"), `CITY`, `CONTACT PERSON`, `DESIGNATION`, `PHONE NUMBER`, `EMAIL ID`, `DATE OF CALL`, `ACTION TAKEN`, `FOLLOW-UP DATE`, `COMMENT 1`, `COMMENT 2`, `COMMENT 3`, `DEAL STATUS`, `FEE MAX (RS.)`, `DIST. FROM JP NAGAR 3P`.
+
+The 5th sheet, "Follow-Up Reminders", is NOT a separate data source — it's a manually-maintained filtered view of leads with upcoming follow-up dates, pulled from the other 4 sheets. **Do not import it as its own category.** In the new app this becomes a computed/dynamic view (query leads by `followUpDate`), not a stored table.
+
+---
+
+## 3. Backend structure (Express)
+
+```
+server/
+├── src/
+│   ├── config/
+│   │   └── db.js                 # mongoose connection
+│   ├── models/
+│   │   ├── Lead.js
+│   │   └── DuplicateFlag.js
+│   ├── routes/
+│   │   └── leads.routes.js
+│   ├── controllers/
+│   │   └── leads.controller.js
+│   ├── services/
+│   │   ├── excelImport.service.js   # parses uploaded workbook -> Lead docs
+│   │   ├── excelExport.service.js   # Lead docs -> workbook
+│   │   ├── dedupe.service.js        # phone/email normalization + duplicate lookup
+│   │   └── followups.service.js     # today/overdue/upcoming queries
+│   ├── middleware/
+│   │   ├── upload.js              # multer config (memory storage, .xlsx only, size limit)
+│   │   └── errorHandler.js
+│   ├── utils/
+│   │   └── normalize.js           # normalizePhone(), normalizeEmail()
+│   └── app.js
+├── .env                            # MONGO_URI, PORT
+├── package.json
+└── server.js                       # entry point, starts app.listen
+```
+
+Packages: `express mongoose multer xlsx cors dotenv express-async-handler`
+
+---
+
+## 4. Data model
+
+### Lead
+```js
+{
+  schoolName: String,
+  board: String,
+  feesText: String,          // raw "1.75-5.35L" style text from sheet
+  feeMax: Number,             // numeric, used for category cutoffs / sorting
+  city: String,
+  contactPerson: String,
+  designation: String,
+  phoneNormalized: String,    // unique, sparse index — last 10 digits only, no +91/spaces/dashes
+  phoneRaw: String,           // original as typed in the sheet, for display
+  email: String,              // lowercase, trimmed, indexed
+  dateOfCall: Date,
+  actionTaken: String,
+  followUpDate: Date,
+  comment1: String,
+  comment2: String,
+  comment3: String,
+  dealStatus: String,         // enum, default "New"
+  category: String,           // "Premium" | "Mid-Range" | "Budget" | "Fee Not Listed"
+  distance: String,
+  history: [{ oldStatus, newStatus, note, changedAt }],
+  createdAt, updatedAt        // via timestamps: true
+}
+```
+
+`dealStatus` enum: `New, In Progress, Interested, Not Interested, RNR, Call Back Requested, Closed Won, Closed Lost`
+
+### DuplicateFlag
+```js
+{
+  leadId: ObjectId (ref Lead),
+  matchedLeadId: ObjectId (ref Lead),
+  matchType: "phone" | "email",
+  resolved: Boolean (default false),
+  createdAt
+}
+```
+
+---
+
+## 5. Business logic the backend must implement
+
+### a) Import flow (`POST /api/leads/upload`)
+1. Accept `.xlsx` via multer (memory storage, reject non-xlsx, max ~10MB)
+2. Parse with `xlsx.read()`, iterate the 4 category sheets only (skip "Follow-Up Reminders")
+3. For each sheet, read from row index 1 onward (`range: 1`) so the banner row is skipped and row 2 becomes the header row
+4. For each data row:
+   - Normalize phone → `normalizePhone()`: strip all non-digits, take last 10 digits
+   - Normalize email → lowercase + trim
+   - Skip the row entirely if both phone and email are empty (unusable lead)
+   - Look up existing lead by `phoneNormalized` first, then by `email` if no phone match
+   - If a match is found → do NOT create a duplicate row. Instead create a `DuplicateFlag` pointing at the existing lead, and skip insert
+   - If no match → create the `Lead` document with `category` set from the sheet name
+5. Return a summary: `{ inserted, duplicatesFound: [...], skippedRows }`
+
+### b) Duplicate detection rules
+- **Primary key for "same lead":** normalized phone number (10 digits, prefix-stripped)
+- **Secondary key:** normalized email
+- Do NOT dedupe on school name alone — too many near-identical names (e.g. same school listed under a branch name) to be reliable; treat name-only similarity as informational, not auto-flagged
+- Duplicates are never silently deleted — they always go into `DuplicateFlag` for a human to review and merge
+
+### c) Merge flow (`POST /api/leads/duplicates/:flagId/merge`)
+- Given `keepId` and `discardId`, copy over any comment fields that are empty on the kept record but filled on the discarded one, append the discarded record's `history` array onto the kept one, delete the discarded record, mark the flag `resolved: true`
+
+### d) Status update flow (`PATCH /api/leads/:id/status`)
+- Push `{ oldStatus, newStatus, note }` onto `history` before overwriting `dealStatus`
+- Never delete history — this is the audit trail of every call outcome
+
+### e) Follow-ups (computed, not stored)
+- `GET /api/leads/followups?range=today|overdue|upcoming`
+- Filters on `followUpDate` relative to current date, excludes leads already `Closed Won`/`Closed Lost`
+- This endpoint recreates what the "Follow-Up Reminders" sheet did manually — it must always be a live query, never a separately-maintained collection, or it will drift out of sync like the spreadsheet did
+
+### f) Filtering / search (`GET /api/leads`)
+- Query params: `category`, `status`, `city`, `search` (matches school name, contact person, phone, or email via regex), `page`, `limit`
+- This endpoint powers the category tabs ("separations") in the UI
+
+---
+
+## 6. API endpoint list
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/leads/upload` | Import Excel file, auto-dedupe |
+| GET | `/api/leads` | List/filter/search/paginate |
+| GET | `/api/leads/:id` | Single lead detail |
+| PATCH | `/api/leads/:id/status` | Update deal status + log history |
+| PATCH | `/api/leads/:id` | Edit general lead fields (contact info, comments) |
+| GET | `/api/leads/duplicates` | List unresolved duplicate flags |
+| POST | `/api/leads/duplicates/:flagId/merge` | Merge two leads |
+| GET | `/api/leads/followups` | Dynamic today/overdue/upcoming view |
+| GET | `/api/leads/export` | Export current leads back to `.xlsx`, grouped by category |
+| GET | `/api/leads/stats` | Counts by category and by status, for a dashboard |
+
+---
+
+## 7. Build order (suggested phases for the agent)
+
+1. Scaffold Express app, connect Mongoose to MongoDB, health-check route
+2. Build `Lead` and `DuplicateFlag` models
+3. Build `normalize.js` utils + unit-test phone normalization against edge cases (leading 0, +91, spaces, dashes, `.0` from Excel reading numbers as floats)
+4. Build the Excel import service + `/upload` route, test against the real sample file
+5. Build list/filter/search route
+6. Build status update route + history
+7. Build duplicate detection route + merge route
+8. Build follow-ups route
+9. Build export route
+10. Only after backend is solid: start Next.js frontend (upload page → category tabs → lead table with inline status dropdown → duplicates review page → follow-ups widget)
+
+---
+
+## 8. Known data quirks to handle defensively
+
+- `PHONE NUMBER` sometimes comes through as a number (e.g. `9916483926.0`) instead of a string — coerce with `String()` before normalizing
+- Some rows have `null` in fields like `BOARD` or `FEE MAX` — all schema fields should be optional except phone/email presence check
+- `FEES` is a free-text range string, not usable for numeric sorting — always use `FEE MAX (RS.)` for anything numeric/category-boundary related
+- Dates come in as native JS Date objects when parsed with `cellDates: true` — don't re-parse them as strings
